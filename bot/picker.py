@@ -956,6 +956,7 @@ class Picker:
         self.portal_click, self.gone_since = 0.0, None
         self.portal_kind, self.same_side = None, None
         self.leave_t0, self.leave_esc, self.leave_gone = None, False, None
+        self.portal_n = 0
         self.town_since = None
         self.forced = False
         self.route_played, self.route_note, self.route_end = False, False, None
@@ -2326,9 +2327,9 @@ class Picker:
                 self._portal_left(now, want)
             return
         self.leave_gone = None
-        if now - self.leave_t0 > 25 and (not self.portal_click or now - self.portal_click > 8):
+        if now - self.leave_t0 > 40 or (now - self.leave_t0 > 25 and (not self.portal_click or now - self.portal_click > 8)):
             self.leave_esc = True
-            self.log("25초 동안 포탈로 들어가지 못함: Esc -> 저장 후 나가기로 마을로")
+            self.log("%d초 동안 포탈로 들어가지 못함: Esc -> 저장 후 나가기로 마을로" % (now - self.leave_t0))
             return
         if frame is None or (self.portal is None and (mark is None or self.portals)):
             self.release()                             # (the portals take a moment to stand up)
@@ -2374,10 +2375,16 @@ class Picker:
                         self.portal_note = now
                         self.log("포탈 쪽으로 이동")
                 return
-            if now - self.last_click > 2.0:
+            if now - self.last_click > 1.2:
+                # (since the 2026-11-30 patch one click does not take a portal - the first only walks up to
+                # it: clicked twice in a row, and again every 1.2 s until the run changes)
                 if self._world_click(portal[0], portal[1] + 15 * s, portal_ok=True):     # the lower half of the ring
-                    self.last_click = self.portal_click = now
-                    self.log("포탈 클릭: 다음 판으로")
+                    time.sleep(0.35)
+                    self._world_click(portal[0], portal[1] + 15 * s, portal_ok=True)
+                    self.last_click = self.portal_click = time.time()
+                    self.portal_n = getattr(self, "portal_n", 0) + 1
+                    if self.portal_n == 1 or self.portal_n % 5 == 0:
+                        self.log("포탈 두 번 클릭 (%d번째): 다음 판으로" % self.portal_n)
         elif mark is not None:
             self._mark_walk(me, mark, frame, s, now)
         elif self._portal_vec(now) is not None:
