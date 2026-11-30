@@ -179,6 +179,43 @@ def find_portal_screen(frame, s):
     return None if best is None else best[1]
 
 
+def find_portals(frame, s):
+    """Every portal in the game view (since the 2026-11-30 patch the boss leaves three: a blue one to
+    town and two red ones - '공포 영역 N 다시 하기' (the same stage) and the newest open stage).
+    -> [(x, y, 'red' | 'blue')], ring centres in frame pixels."""
+    h, w = frame.shape[:2]
+    k = 4
+    small = cv2.resize(frame, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    b, g, r = [small[:, :, i].astype(np.int32) for i in range(3)]
+    masks = (("red", (r >= 170) & (g <= 120) & (b <= 90) & (r - g >= 80)),
+             ("blue", (b >= 225) & (r <= 200) & (b - r >= 55) & (g <= 210) & (b - g >= 40)))
+    out = []
+    for col, m in masks:
+        m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        for st, c in _blobs(m):
+            x, y, bw, bh, area = st
+            fw, fh = bw * k / s, bh * k / s
+            if not (28 <= fw <= 125 and 50 <= fh <= 178 and 1.15 <= fh / fw <= 2.6):
+                continue
+            if area * k * k / (s * s) < 900 or area / float(bw * bh) < 0.12:
+                continue
+            p = ((x + bw / 2.0) * k, (y + bh / 2.0) * k)
+            if not any(abs(p[0] - q[0]) < 50 * s and abs(p[1] - q[1]) < 50 * s for q in out):
+                out.append((p[0], p[1], col))
+    return out
+
+
+def portal_redo_score(frame, s, p):
+    """How well the grey label above a red portal reads '다시 하기' (= the same stage again)."""
+    h, w = frame.shape[:2]
+    x0, x1 = int(max(0, p[0] - 120 * s)), int(min(w, p[0] + 120 * s))
+    y0, y1 = int(max(0, p[1] - 100 * s)), int(max(0, p[1] - 25 * s))
+    if x1 - x0 < 20 or y1 - y0 < 10:
+        return 0.0
+    crop = frame[y0:y1, x0:x1]
+    return max(spot.label_score(crop, s, "다시하기"), spot.label_score(crop, s, "하기"))
+
+
 NPCS = ["찰시", "파라", "흐라틀리", "할부", "라주크"]      # the smith who appears beside the portal, by act
 
 
@@ -502,6 +539,9 @@ class Picker:
         self.tries, self.arrived, self.clean_seen = {}, None, 0.0
         self.vel, self.prev_me, self.prev_at, self.near_since, self.ring = None, None, 0.0, None, 0
         self.frame, self.portal, self.slow_at, self.busy = None, None, 0.0, False
+        self.portals, self.portal_kind, self.same_side = [], None, None   # (the three portals after the boss)
+        self.leave_t0, self.leave_esc, self.leave_gone, self.set_note = None, False, None, 0.0
+        self.run_stage = None          # the stage this run was started as (0: the newest open stage)
         self.panel_at, self.top, self.forced = 0.0, 0, False
         self.portal_note, self.inv_open_since = 0.0, None
         self.panel_since, self.panel_esc = None, 0.0
@@ -607,7 +647,9 @@ class Picker:
         """Screen areas covered by the exit portal (a click or a held button there would take it):
         [(centre x, centre y, half width, half height)]."""
         pts = []
-        if self.portal is not None:
+        if self.portals:
+            pts += [(p[0], p[1] + 60 * s) for p in self.portals]           # (all three: any of them takes him)
+        elif self.portal is not None:
             pts.append((self.portal[0], self.portal[1] + 60 * s))          # its ring centre -> its foot
         elif self.ss_home is not None and self.pos is not None and not self.ss_done:
             # not recognised on this frame (half off the screen, covered): where it must be
@@ -704,7 +746,12 @@ class Picker:
                 import json
                 from . import paths
                 with open(paths.p(self.ME_FILE), "r", encoding="utf-8") as f:
-                    self.me = json.load(f) or {}
+                    old = json.load(f) or {}
+                # the character to play is the one on screen when the helper starts (a new hero - say a
+                # Barbarian after the Amazon - is not 'another character' to be swapped back)
+                self.me = {}
+                if old.get("life"):
+                    self.log("[캐릭터] 지금 캐릭터를 사냥할 캐릭터로 새로 기억함 (이전 기록: 생명력 최대 %d)" % old["life"])
             except (OSError, ValueError):
                 self.me = {}
         return self.me
@@ -907,6 +954,8 @@ class Picker:
         self.inv_check, self.need_smith = None, True
         self.loot_tries, self.loot_goal, self.loot_hits = {}, None, []
         self.portal_click, self.gone_since = 0.0, None
+        self.portal_kind, self.same_side = None, None
+        self.leave_t0, self.leave_esc, self.leave_gone = None, False, None
         self.town_since = None
         self.forced = False
         self.route_played, self.route_note, self.route_end = False, False, None
@@ -999,6 +1048,7 @@ class Picker:
                         self.wp_term_tab = lit_main
                     self.io.click(*geo.raw(sorter.WP_X, sorter.WP_ROW1 + sorter.WP_PITCH * fr[0]))
                     self.wp_fr_at = now
+                    self.run_stage = 0
                     self.log("웨이포인트: 새로 열린 공포 영역(%d번째 줄) 시작" % (fr[0] + 1))
                     return True
                 if stage <= 0 and done:
@@ -1125,6 +1175,7 @@ class Picker:
             return True
         self.wp_miss = 0
         self.io.click(*geo.raw(sorter.WP_X, sorter.WP_LIST_ROW1 + sorter.WP_LIST_PITCH * row))
+        self.run_stage = stage
         self.log("웨이포인트: 공포 영역 %d 시작" % stage)
         self.wp_list_tab = None
         return True
@@ -1196,6 +1247,8 @@ class Picker:
         # worked out from the campfire (or from the stash, right after a tidy-up there)
         if now - self.town_since < 1.5 or now - self.wp_time < 4:
             return
+        if self._wp_hover(frame, s, now):
+            return
         if now - self.explore_at >= 1.4 and self.wp_walks < 8:
             g = self._wp_guess(frame, s, now)
             if g is not None:
@@ -1239,6 +1292,49 @@ class Picker:
                 self._hold(direction(dx, dy))
         elif not self.mouse and now - self.explore_at >= 1.0:
             self.release()
+
+    WP_ARRIVE = (0.0, -108.0)   # since the 2026-11-30 patch one arrives in town just below the waypoint pad
+
+    def _wp_hover(self, frame, s, now):
+        """Neither its name nor its flames read (the arrival notice covers the pad): the mouse goes over the
+        spots round where the pad is on arrival; where '웨이포인트' shows, that spot is clicked. Once per
+        town stay (a picture of the screen is kept in snaps for a look afterwards). -> True when clicked."""
+        if getattr(self, "wph_town", None) == self.town_since:
+            return False
+        self.wph_town = self.town_since
+        h, w = frame.shape[:2]
+        cx, cy = w / 2.0, self.top + (h - self.top) / 2.0
+        gx, gy = cx + self.WP_ARRIVE[0] * s, cy + self.WP_ARRIVE[1] * s
+        pts = [(dx, dy) for dy in range(-66, 67, 22) for dx in range(-110, 111, 22)]
+        pts.sort(key=lambda p: p[0] ** 2 + p[1] ** 2)
+        self.release()
+        best = 0.0
+        for px, py in pts:
+            x, y = gx + px * s, gy + py * s
+            if not (0.04 * w < x < 0.96 * w and self.top + 45 * s < y < h - 125 * s):
+                continue
+            self.io.move(int(x), int(y))
+            time.sleep(0.08)
+            g = self.io.grab()
+            if g is None or g.shape[:2] != (h, w):
+                continue
+            x0, x1 = int(max(0, x - 140 * s)), int(min(w, x + 140 * s))
+            y0, y1 = int(max(0, y - 120 * s)), int(min(h, y + 10 * s))
+            sc = spot.label_score(g[y0:y1, x0:x1], s, "웨이포인트")
+            best = max(best, sc)
+            if sc >= 0.7:
+                if self._town_click(x, y, portal_ok=False):
+                    self.wp_time = now
+                    self.log("마을: 웨이포인트 자리를 마우스로 찾아 클릭 (화면 %d, %d)" % (x, y))
+                    return True
+                break
+        self.log("마을: 웨이포인트를 못 찾음 (도착 자리 위쪽을 마우스로 훑음, 가장 비슷한 정도 %.2f) - 화면을 snaps에 저장" % best)
+        try:
+            base = os.path.dirname(os.path.dirname(os.path.abspath(sorter.__file__)))
+            sorter.save_snap(base, frame, "마을: 웨이포인트 못 찾음")
+        except Exception:
+            pass
+        return False
 
     def _wp_guess(self, frame, s, now):
         """Where the waypoint pad must be (may be off screen): from the campfire, or - right after a
@@ -1557,8 +1653,8 @@ class Picker:
                 self._go_smith(frame, s, now, me, portal, mark, "패스트 모드: 주운 %d개 정리" % self.count)
                 return
             if self.exit_tries < 6:
-                self._exit_town(now, "패스트 모드: %s -> Esc로 마을로 가서 다음 판"
-                                % ("정리 끝" if cleaned else "주울 표시 없음" if not self.count else "줍기 끝"))
+                self._leave(now, "패스트 모드: %s -> Esc로 마을로 가서 다음 판"
+                            % ("정리 끝" if cleaned else "주울 표시 없음" if not self.count else "줍기 끝"), me, mark)
             return
         if self.stage_start is None:
             self.stage_start, self.gave_up = now, False
@@ -1597,7 +1693,10 @@ class Picker:
             return
         if (self.over_since is not None and self.state.get("cleaned", 0) > self.over_since
                 and self.exit_tries < 6):
-            self._exit_town(now)                       # tidied up at the smith: Esc -> town -> next run
+            self._leave(now, "창고 정리 끝: Esc로 마을로 가서 다음 판", me, mark)   # tidied up at the smith
+            return
+        if self.over_since is not None and self.exit_tries < 6:
+            self._leave(now, "줍기 끝: Esc로 마을로 가서 다음 판", me, mark)
             return
         self._portal_now(frame, s, now, me, portal, mark)
 
@@ -1970,7 +2069,7 @@ class Picker:
         if st == "exit":
             self.release()
             if self.exit_tries < 6:
-                self._exit_town(now, "[4단계] Esc -> 저장 후 나가기 -> 마을 (파밍 %d개, 정리 %d번, %.0f초)"
+                self._leave(now, "[4단계] Esc -> 저장 후 나가기 -> 마을 (파밍 %d개, 정리 %d번, %.0f초)"
                                 % (self.count, self.w_rounds, now - (self.over_since or now)))
 
     def _fast_kinds(self):
@@ -2134,6 +2233,120 @@ class Picker:
         if self.exit_tries >= 6:
             self.log("Esc 메뉴로 마을에 가지 못함 (6번): %s" % (
                 "판 시간 제한으로 나갈 때까지 기다림" if self.opts.get("fast_mode") else "포탈로 다음 판"))
+
+    # ---- the three portals after the boss (2026-11-30 patch) --------------------------------------
+    PORTAL_KO = {"town": "파란 포탈 (마을)", "same": "빨간 포탈 (같은 단계 다시 하기)",
+                 "next": "빨간 포탈 (새로 열린 단계)"}
+
+    def _portal_want(self):
+        """Which portal ends this run: 'town' (the stash / a tidy-up / another stage has to be picked at the
+        waypoint), 'same' (the stage set on the phone again) or 'next' (no stage set: the newest open one)."""
+        st = self.state
+        if st.get("town_tidy") or st.get("ess_check") or (st.get("tidy_now", 0) or 0) > self.tidy_seen:
+            return "town"
+        stage = int(st.get("target", self.opts.get("town_stage", 0)) or 0)
+        if stage <= 0:
+            return "next"
+        if self.run_stage is None or self.run_stage == stage:
+            return "same"
+        if self.run_stage == 0:
+            return "next"                              # the set stage is not open yet: on up the newest one
+        return "town"                                  # the stage was changed during the run
+
+    def _portal_kinds(self, frame, s):
+        """-> {'town': p, 'same': p, 'next': p} for the portals on screen (missing ones left out).
+        The red one under '공포 영역 N 다시 하기' is 'same'; when its label is covered, the side it was read
+        on before - or, never read, the left one - is taken."""
+        reds = sorted([p for p in self.portals if p[2] == "red"], key=lambda p: p[0])
+        out = {}
+        blues = [p for p in self.portals if p[2] == "blue"]
+        if blues:
+            out["town"] = blues[0]
+        if len(reds) >= 2:
+            sc = [portal_redo_score(frame, s, p) for p in reds[:2]]
+            if max(sc) >= 0.68 and abs(sc[0] - sc[1]) >= 0.15:
+                i = 0 if sc[0] > sc[1] else 1
+                self.same_side = "left" if i == 0 else "right"
+            elif self.same_side is None:
+                self.same_side = "left?"
+            i = 1 if self.same_side == "right" else 0
+            out["same"], out["next"] = reds[i], reds[1 - i]
+        elif len(reds) == 1:
+            sc = portal_redo_score(frame, s, reds[0])
+            if sc >= 0.68:
+                out["same"] = reds[0]
+            elif blues or sc < 0.5:
+                out["next"] = reds[0]
+        return out
+
+    def _choose_portal(self, frame, s, now):
+        """The portal to walk into (the one that fits _portal_want), or None. A single red portal without
+        the town portal beside it is the old one-portal exit: taken as it is."""
+        if not self.portals:
+            return None
+        reds = [p for p in self.portals if p[2] == "red"]
+        if len(self.portals) == 1 and reds:
+            return reds[0][0], reds[0][1]
+        try:
+            kinds = self._portal_kinds(frame, s)
+        except Exception:
+            kinds = {}
+        want = self._portal_want()
+        p = kinds.get(want)
+        if p is None and want == "town":
+            return None                                # (Esc -> town then)
+        if p is None:
+            return None
+        if self.portal_kind != want and now - self.set_note > 20:
+            self.set_note = now
+            self.log("포탈 %d개 확인 → %s로 감%s" % (len(self.portals), self.PORTAL_KO[want],
+                                                  " (글자를 못 읽어 왼쪽 빨간 포탈을 '다시 하기'로 봄)"
+                                                  if want != "town" and self.same_side == "left?" else ""))
+        self.portal_kind = want
+        return p[0], p[1]
+
+    def _leave(self, now, why, me=None, mark=None):
+        """After the boss: the next run through the portal that fits (no town, no waypoint); the town and
+        anything that does not work out within 25 s: Esc -> 저장 후 나가기 as before."""
+        want = self._portal_want()
+        if self.leave_esc or self.exit_tries > 0 or (want == "town" and self.portal is None
+                                                     and (self.leave_t0 is None or now - self.leave_t0 > 4)):
+            self._exit_town(now, why)                  # (the town without its blue portal on screen: Esc)
+            return
+        frame = self.frame
+        if self.leave_t0 is None:
+            self.leave_t0 = now
+            self.log(why.replace("Esc로 마을로 가서 다음 판", "포탈로 다음 판" if want != "town" else "파란 포탈로 마을").replace(
+                "Esc -> 저장 후 나가기 -> 마을", "포탈로 다음 판").replace("줍기 없이 Esc로 다음 판", "줍기 없이 포탈로 다음 판")
+                     + " (%s)" % self.PORTAL_KO[want])
+        if self.portal_click and now - self.portal_click < 30 and not self.portals:
+            if self.leave_gone is None:
+                self.leave_gone = now
+            elif now - self.leave_gone >= 2.0:
+                self._portal_left(now, want)
+            return
+        self.leave_gone = None
+        if now - self.leave_t0 > 25 and (not self.portal_click or now - self.portal_click > 8):
+            self.leave_esc = True
+            self.log("25초 동안 포탈로 들어가지 못함: Esc -> 저장 후 나가기로 마을로")
+            return
+        if frame is None or (self.portal is None and (mark is None or self.portals)):
+            self.release()                             # (the portals take a moment to stand up)
+            return
+        h, w = frame.shape[:2]
+        s = (h - self.top) / 600.0
+        self._portal_now(frame, s, now, me, self.portal, mark)   # (off screen: toward its minimap mark)
+
+    def _portal_left(self, now, kind):
+        """Went through a portal: a new run starts (the engine's stage clock too)."""
+        self.log("포탈로 이동함 (%s): 새 판 준비" % self.PORTAL_KO.get(kind, kind))
+        if kind == "next":
+            self.run_stage = 0
+        self.state["over"] = False
+        self.state["run_reset"] = self.reset_seen = time.time()
+        if kind == "town":
+            self.state["town_check"] = time.time() + 40
+        self._new_run()
 
     def _portal_now(self, frame, s, now, me, portal, mark):
         self.npc_since = None
@@ -2306,7 +2519,22 @@ class Picker:
             return True
         self.inv_open_since = None
         self.panel_since = None
-        self.portal = find_portal_screen(frame, s)
+        try:
+            self.portals = find_portals(frame, s)
+        except Exception:
+            self.portals = []
+        self.portal = self._choose_portal(frame, s, now)
+        full_set = sum(1 for p in self.portals if p[2] == "red") >= 2 and any(p[2] == "blue" for p in self.portals)
+        if self.over_since is None and full_set and self.run_text and self._boss_ok(now, True):
+            # the town portal and the two red ones stand only after the boss died: as good as the notice
+            if now - self.gate_at > 30:
+                self.log("보스 처치 뒤 생기는 포탈 3개(파랑 1, 빨강 2) 확인")
+            self.gate_at = now
+            self.over_since = now
+            self.last_gain = now
+            self.state["over"] = True
+            self.state["over_at"] = now
+            self.log("보스 처치 확인: 사냥 종료, 수집 시작")
         if self.over_since is None:
             try:
                 if sorter.portal_opened(sorter.Geo(frame).normalize(frame)) >= 0.55 and self._boss_ok(now, True):
@@ -2330,7 +2558,11 @@ class Picker:
             if self.gone_since is None:
                 self.gone_since = now
             if now - self.gone_since >= 2.0:
-                self.log("포탈로 이동함: 새 판 준비")
+                self.log("포탈로 이동함%s: 새 판 준비" % (" (%s)" % self.PORTAL_KO[self.portal_kind]
+                                                    if self.portal_kind in self.PORTAL_KO else ""))
+                if self.portal_kind == "next":
+                    self.run_stage = 0
+                self.state["run_reset"] = self.reset_seen = time.time()
                 return True
         else:
             self.gone_since = None
@@ -2590,7 +2822,7 @@ class Picker:
             if now - self.over_since < 3.0:
                 return
             if self.exit_tries < 6:
-                self._exit_town(now, "패스트 & 노파밍: 보스 처치 3초 뒤 -> 줍기 없이 Esc로 다음 판")
+                self._leave(now, "패스트 & 노파밍: 보스 처치 3초 뒤 -> 줍기 없이 Esc로 다음 판")
             return
         if self.opts.get("fast_mode") and self.over_since is not None and not self.forced:
             # 패스트 모드: the essences come into the bags by themselves when the boss dies. Pick up
@@ -2615,12 +2847,12 @@ class Picker:
                          % "·".join(("주얼" if k == "jewel" else "유니크·세트") for k in ("jewel", "unique") if k in want))
             if self.fast_pick is None:
                 if self.exit_tries < 6:
-                    self._exit_town(now, "패스트 모드: 보스 처치 -> Esc로 마을로 가서 다음 판")
+                    self._leave(now, "패스트 모드: 보스 처치 -> Esc로 마을로 가서 다음 판")
                 return                            # 패스트 모드 never picks up more: wait for the time limit
             if self.exit_tries > 0:
                 self.release()
                 if self.exit_tries < 6:
-                    self._exit_town(now, "패스트 모드: 줍기 끝 -> Esc로 마을로 가서 다음 판")
+                    self._leave(now, "패스트 모드: 줍기 끝 -> Esc로 마을로 가서 다음 판")
                 return
         if self.over_since is not None and self.w_stage:
             self._wrapup(frame, now)
