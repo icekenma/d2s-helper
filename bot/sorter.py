@@ -2311,24 +2311,57 @@ MENU_PENTAS = ((259, 378), (542, 378))    # the red pentagrams beside it while t
 
 
 MENU_ROWS = (172, 224, 276, 329, 381)      # the five lines of the Esc menu (the last: 저장 후 나가기)
+MENU_DY = [0]      # how far the menu stands from those places (since 2026-11-30 it is drawn higher, -32,
+                   # when lines about the run stand under it): the last one read
+
+
+def menu_dy(norm):
+    """The Esc menu found at any height: '게임으로 돌아가기' and '저장 후 나가기' both read at the same shift
+    (straight above / below their old places). -> the shift (also kept in MENU_DY), or None."""
+    if norm is None or "menu_exit" not in _marks or "menu_back" not in _marks:
+        return None
+    got = []
+    for k in ("menu_back", "menu_exit"):
+        img, x, y = _marks[k]
+        h, w = img.shape[:2]
+        y0, x0 = max(0, y - 80), max(0, x - 20)
+        roi = norm[y0:y + h + 50, x0:x + w + 20]
+        if roi.shape[0] < h or roi.shape[1] < w:
+            return None
+        r = cv2.matchTemplate(_textmap(roi), _textmap(img), cv2.TM_CCOEFF_NORMED)
+        _, v, _, loc = cv2.minMaxLoc(r)
+        if not np.isfinite(v):
+            return None
+        got.append((float(v), x0 + loc[0] - x, y0 + loc[1] - y))
+    (v1, dx1, dy1), (v2, dx2, dy2) = got
+    if min(v1, v2) >= 0.22 and v1 + v2 >= 0.5 and abs(dx1) <= 4 and abs(dx2) <= 4 and abs(dy1 - dy2) <= 4:
+        MENU_DY[0] = int(round((dy1 + dy2) / 2.0))
+        return MENU_DY[0]
+    return None
+
+
+def menu_pt(pt):
+    """A point of the Esc menu where the menu stands now."""
+    return pt[0], pt[1] + MENU_DY[0]
 
 
 def lit_row(norm):
     """Which menu line has the pentagrams beside it: 0..4, or None."""
     if norm is None:
         return None
-    roi = norm[110:430].astype(np.int32)
+    roi = norm[70:430].astype(np.int32)
     b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
     m = ((r > 150) & (g < 70) & (b < 70)).astype(np.uint8)
     n, _, st, cen = cv2.connectedComponentsWithStats(cv2.dilate(m, np.ones((5, 5), np.uint8)))
-    blobs = [(cen[i][0], cen[i][1] + 110) for i in range(1, n) if 150 <= st[i][4] <= 2500
-             and 15 <= st[i][2] <= 60 and 15 <= st[i][3] <= 60]
+    blobs = [(cen[i][0], cen[i][1] + 70) for i in range(1, n) if 80 <= st[i][4] <= 2500
+             and 6 <= st[i][2] <= 60 and 15 <= st[i][3] <= 60]      # (turning: seen edge on, thin)
+    rows = [y_ + MENU_DY[0] for y_ in MENU_ROWS]
     for l in blobs:
         for r_ in blobs:
             if l[0] < 390 < 410 < r_[0] and abs(l[1] - r_[1]) < 10:
                 yy = (l[1] + r_[1]) / 2.0
-                i = min(range(len(MENU_ROWS)), key=lambda k: abs(MENU_ROWS[k] - yy))
-                if abs(MENU_ROWS[i] - yy) < 20:
+                i = min(range(len(rows)), key=lambda k: abs(rows[k] - yy))
+                if abs(rows[i] - yy) < 20:
                     return i
     return None
 
@@ -2340,12 +2373,12 @@ def esc_menu_open(norm):
         return False
     if _again[0] is not None and run_ended(norm, None) >= 0.5:
         return False                              # the run-end screen has pentagrams too
-    roi = norm[110:430].astype(np.int32)
+    roi = norm[70:430].astype(np.int32)
     b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
     m = ((r > 150) & (g < 70) & (b < 70)).astype(np.uint8)
     n, _, st, cen = cv2.connectedComponentsWithStats(cv2.dilate(m, np.ones((5, 5), np.uint8)))
-    blobs = [(cen[i][0], cen[i][1], st[i][4]) for i in range(1, n) if 150 <= st[i][4] <= 2500
-             and 15 <= st[i][2] <= 60 and 15 <= st[i][3] <= 60]
+    blobs = [(cen[i][0], cen[i][1], st[i][4]) for i in range(1, n) if 80 <= st[i][4] <= 2500
+             and 6 <= st[i][2] <= 60 and 15 <= st[i][3] <= 60]
     left = [bl for bl in blobs if 120 < bl[0] < 390]
     right = [bl for bl in blobs if 410 < bl[0] < 680]
     pair = any(abs(l[1] - r_[1]) < 10 and abs((l[0] + r_[0]) / 2.0 - 400) < 40 for l in left for r_ in right)
@@ -2405,8 +2438,11 @@ def menu_open(norm):
     """The Esc menu is up: its lines, or a pair of red pentagrams beside one of its lines."""
     if norm is None:
         return False
+    if menu_dy(norm) is not None:
+        return True                               # (at its new height too)
     v = menu_text(norm)
     if v >= 0.55:
+        MENU_DY[0] = 0
         return True
     return v >= 0.4 and esc_menu_open(norm)      # weaker lines + pentagrams beside a menu line
 
@@ -2484,7 +2520,7 @@ def leave_via_menu(io, log, open_menu, keys=None, attempt=1):
                 save_snap(_snap_base[0], f_, "Esc 메뉴 인식 실패")
             except Exception:
                 pass
-        bx, by = Geo(f_).raw(*MENU_EXIT)
+        bx, by = Geo(f_).raw(*menu_pt(MENU_EXIT))
         io.move(bx, by)
         time.sleep(0.35)
         io.click(bx, by)
@@ -2539,7 +2575,7 @@ def leave_via_menu(io, log, open_menu, keys=None, attempt=1):
         close_all()
         return False
     geo = Geo(f)
-    x, y = geo.raw(*MENU_EXIT)
+    x, y = geo.raw(*menu_pt(MENU_EXIT))
     use_keys = has_keys and attempt % 2 == 1      # 1, 3, 5: keyboard / 2, 4, 6: mouse
     if not blind and not confirm_shown(n):
         if use_keys:
@@ -2642,4 +2678,4 @@ def exit_menu_shown(norm):
         roi = norm[y - r:y + r, x - r:x + r].astype(np.int32)
         b, g, rr = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
         return float(((rr > 150) & (g < 70) & (b < 70)).mean())
-    return all(red(x, y) >= 0.22 for x, y in MENU_PENTAS)
+    return all(red(*menu_pt((x, y))) >= 0.22 for x, y in MENU_PENTAS)
