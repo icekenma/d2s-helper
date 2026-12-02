@@ -29,7 +29,8 @@ STASH_SUBTABS2 = {"개인": (131, 52), "공유 1": (174, 52), "공유 2": (201, 
 STASH_ORDER = ["개인", "공유 1", "공유 2", "공유 3", "공유 4", "공유 5", "공유 6"]
 PARK = (400, 500)   # empty stone area between the two panels' bottoms
 # name -> (file, expected top-left x, y)
-MARKS = {"subtabs2": ("subtabs2.png", 162, 44), "menu_back": ("menu_back.png", 300, 152), "menu_exit": ("menu_exit.png", 280, 360), "confirm": ("confirm.png", 240, 214), "panel": ("panel.png", 332, 9), "panel2": ("panel2.png", 193, 6), "stash": ("stash.png", 200, 447),
+MARKS = {"savedata": ("savedata.png", 330, 85), "cantstart": ("cantstart.png", 290, 240), "splash": ("splash.png", 290, 488),
+         "subtabs2": ("subtabs2.png", 162, 44), "menu_back": ("menu_back.png", 300, 152), "menu_exit": ("menu_exit.png", 280, 360), "confirm": ("confirm.png", 240, 214), "panel": ("panel.png", 332, 9), "panel2": ("panel2.png", 193, 6), "stash": ("stash.png", 200, 447),
          "personal": ("stash_personal.png", 104, 40), "shop": ("shop.png", 100, 66),
          "inv": ("inv.png", 417, 444), "wp": ("wp.png", 354, 447), "wp_main": ("wp_main.png", 340, 62), "forge": ("forge.png", 253, 306), "forge_mode": ("forge_mode.png", 188, 70),
          "title_offline": ("title_offline.png", 330, 337), "title_start": ("title_start.png", 330, 296),
@@ -1155,6 +1156,21 @@ def wp_tab_ranges(frame):
                 lo = r0[0] + 10 * (i - i0)
                 out[i] = (lo, lo + 9) if lo > 0 else None
     return out
+
+def hud_seen(norm):
+    """The game's bottom bar with the red life orb, bright: the game world is up and nothing covers it (no
+    title screen, loading picture, save-data box, dimmed dialog or Esc menu)."""
+    if norm is None:
+        return False
+    r = norm[515:565, 55:105].astype(np.int32)
+    if r.size == 0:
+        return False
+    b, g, rr = r[..., 0], r[..., 1], r[..., 2]
+    return float(((rr > 90) & (rr > g * 2) & (rr > b * 2)).mean()) >= 0.15
+
+
+CANTSTART_OK = (400, 351)        # '확인' of "게임을 시작하지 못했습니다" (an online update is coming)
+
 
 def hud_life(norm):
     """The bottom bar's '생명력: 2041 / 2041' (shown above the red orb) -> the maximum, or None.
@@ -2385,11 +2401,27 @@ def esc_menu_open(norm):
     return pair and lit_row(norm) is not None     # beside one of the menu's five lines
 
 
+def off_game(norm):
+    """A screen outside the game world that has bright lettering at the top right (which reads like a run's
+    information): the splash / title screen, the save-data box, 'could not start the game'."""
+    if norm is None:
+        return False
+    for k in ("splash", "savedata", "cantstart"):
+        if _seen(k, norm, pad=24) >= 0.7:
+            return True
+    return max(_seen("title_start", norm), _seen("title_offline", norm)) >= 0.82
+
+
 def out_of_stage(frame):
     """No run information at the top right ("N막 - 공포 영역 ...", kills): town, or the loading screen."""
     from . import spot
     h, w = frame.shape[:2]
     top = Geo(frame).top
+    try:
+        if off_game(Geo(frame).normalize(frame)):
+            return True                           # (the title screen's logo is no run information)
+    except Exception:
+        pass
     crop = frame[top: top + int(0.13 * (h - top)), int(0.60 * w):]
     return spot.area_mask(crop, (h - top) / 600.0).sum() < 1500
 

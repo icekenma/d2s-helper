@@ -957,6 +957,7 @@ class Picker:
         self.portal_kind, self.same_side = None, None
         self.leave_t0, self.leave_esc, self.leave_gone = None, False, None
         self.portal_n = 0
+        self.pvec = None
         self.town_since = None
         self.forced = False
         self.route_played, self.route_note, self.route_end = False, False, None
@@ -2274,8 +2275,9 @@ class Picker:
         reds = sorted([p for p in self.portals if p[2] == "red"], key=lambda p: p[0])
         out = {}
         blues = [p for p in self.portals if p[2] == "blue"]
-        if blues:
-            out["town"] = blues[0]
+        blue = blues[0] if blues else None
+        if blue is not None:
+            out["town"] = blue
         if len(reds) >= 2:
             sc = [portal_redo_score(frame, s, p) for p in reds[:2]]
             if max(sc) >= 0.68 and abs(sc[0] - sc[1]) >= 0.15:
@@ -2285,12 +2287,27 @@ class Picker:
                 self.same_side = "left?"
             i = 1 if self.same_side == "right" else 0
             out["same"], out["next"] = reds[i], reds[1 - i]
+            if blue is not None:
+                # where the two red ones stand from the blue one: the three stay put while the view moves
+                # with him, so with only one red one (or none) in view they are still known
+                self.pvec = {k: (out[k][0] - blue[0], out[k][1] - blue[1]) for k in ("same", "next")}
         elif len(reds) == 1:
             sc = portal_redo_score(frame, s, reds[0])
+            pv = getattr(self, "pvec", None)
             if sc >= 0.68:
                 out["same"] = reds[0]
-            elif blues or sc < 0.5:
+            elif blue is not None and pv:
+                d = {k: np.hypot(reds[0][0] - blue[0] - v[0], reds[0][1] - blue[1] - v[1]) for k, v in pv.items()}
+                k = min(d, key=d.get)
+                if d[k] < 60 * s:
+                    out[k] = reds[0]
+            elif blue is not None and sc < 0.5:
                 out["next"] = reds[0]
+        pv = getattr(self, "pvec", None)
+        if blue is not None and pv:
+            for k, v in pv.items():
+                if k not in out:
+                    out[k] = (blue[0] + v[0], blue[1] + v[1], "red")   # out of view: where it must be
         return out
 
     def _choose_portal(self, frame, s, now):
@@ -2343,6 +2360,19 @@ class Picker:
         if now - self.leave_t0 > 40 or (now - self.leave_t0 > 25 and (not self.portal_click or now - self.portal_click > 8)):
             self.leave_esc = True
             self.log("%d초 동안 포탈로 들어가지 못함: Esc -> 저장 후 나가기로 마을로" % (now - self.leave_t0))
+            return
+        if frame is not None and self.portal is None and self.portals and now - self.leave_t0 > 3 \
+                and now - self.click_at > 1.5:
+            # the one wanted is not told apart yet (only one red portal in view, its label unread): walk
+            # toward the ones in view - stopping short of them - so that all three come into the picture
+            h, w = frame.shape[:2]
+            s = (h - self.top) / 600.0
+            mx = sum(p[0] for p in self.portals) / len(self.portals)
+            my = sum(p[1] for p in self.portals) / len(self.portals)
+            self._walk_to(w / 2.0 + (mx - w / 2.0) * 0.45, h / 2.0 + (my - h / 2.0) * 0.45, frame, s, now)
+            if now - self.portal_note > 10:
+                self.portal_note = now
+                self.log("포탈이 다 안 보여 (빨간 포탈 %d개) 포탈 쪽으로 조금 걸어감" % sum(1 for p in self.portals if p[2] == "red"))
             return
         if frame is None or (self.portal is None and (mark is None or self.portals)):
             self.release()                             # (the portals take a moment to stand up)
@@ -2433,6 +2463,34 @@ class Picker:
         else:
             self.release()
 
+    def _no_hud(self, frame, norm, now):
+        """Out of the game world: the save-data box (its '다시 시작' WIPES the progress - closed with Esc,
+        nothing in it is ever clicked), 'could not start the game' (an online update: 확인, then a wait),
+        the splash screen (a click to go on to the main menu), loading (wait)."""
+        self.release()
+        if now - getattr(self, "nohud_act", 0.0) < 3.0:
+            return
+        g = sorter.Geo(frame)
+        if sorter.seen(norm, "savedata", pad=24) >= 0.7:
+            self.nohud_act = now
+            self.io.key(Key.esc)
+            self.log("'저장 데이터' 창이 열려 있어 Esc로 닫음 (그 창은 아무것도 누르지 않음)")
+            return
+        if sorter.seen(norm, "cantstart", pad=24) >= 0.7:
+            self.nohud_act = now
+            self.io.click(*g.raw(*sorter.CANTSTART_OK))
+            self.hold_until = now + 120
+            self.log("'게임을 시작하지 못했습니다' (온라인 업데이트 예정): 확인 누르고 2분 기다린 뒤 다시 웨이포인트로")
+            return
+        if sorter.seen(norm, "splash", pad=24) >= 0.7:
+            self.nohud_act = now
+            self.io.click(*g.raw(400, 300))
+            self.log("게임 시작 화면 ('아무 키나 누르십시오'): 클릭해서 첫 메뉴로")
+            return
+        if now - getattr(self, "nohud_note", 0.0) > 60:
+            self.nohud_note = now
+            self.log("게임 화면(아래 생명력 구슬)이 안 보임: 불러오는 중이거나 모르는 화면 - 아무것도 누르지 않고 기다림")
+
     # ---- main -------------------------------------------------------------------------------
     def _title_screen(self, frame, now):
         """The game's main menu (after '저장 후 나가기' in town): '오프라인 플레이', then '시작' to play on."""
@@ -2481,7 +2539,8 @@ class Picker:
         elif self.state.get("town_tidy") and not self.run_text and self.tt_since is not None:
             pass       # tidying up in town (a stash / smith window may be opening): still in town
         else:
-            self.run_text = mask.sum() > 2000         # "N막 - ..." and the kill count of a run
+            self.run_text = mask.sum() > 2000 and not sorter.off_game(norm_c)   # "N막 - ..." and the kill
+                                                                             # count of a run (not the logo)
         if self.run_text:
             self.state["run_text_at"] = now
         if self.run_text and spot.score(mask, "공포영역") >= 0.55:
@@ -2527,6 +2586,14 @@ class Picker:
                 self.io.key(Key.esc)
                 self.frame = None
                 self.log("[마을] Esc 메뉴가 열려 있어 닫음: 웨이포인트로 이동해 사냥을 이어감")
+            return True
+        if not self.run_text and not sorter.hud_seen(norm0):
+            # no game world on screen (title screen, loading picture, the save-data box, a dialog): never
+            # click around - only the screens known here get their one safe key / button
+            self._no_hud(frame, norm0, now)
+            return True
+        if now < getattr(self, "hold_until", 0.0):
+            self.release()                            # (the game said an online update is coming)
             return True
         if o.get("town_start") and self._wp_menu(frame, s, now):
             if self.over_since is not None:
