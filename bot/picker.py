@@ -1250,6 +1250,10 @@ class Picker:
             return
         if self._wp_hover(frame, s, now):
             return
+        if now - self.town_since > 25 and now - getattr(self, "wph_wide", 0.0) > 60:
+            self.wph_wide = now
+            if self._wp_hover(frame, s, now, wide=True):
+                return
         if now - self.explore_at >= 1.4 and self.wp_walks < 8:
             g = self._wp_guess(frame, s, now)
             if g is not None:
@@ -1296,17 +1300,23 @@ class Picker:
 
     WP_ARRIVE = (0.0, -108.0)   # since the 2026-11-30 patch one arrives in town just below the waypoint pad
 
-    def _wp_hover(self, frame, s, now):
+    def _wp_hover(self, frame, s, now, wide=False):
         """Neither its name nor its flames read (the arrival notice covers the pad): the mouse goes over the
         spots round where the pad is on arrival; where '웨이포인트' shows, that spot is clicked. Once per
         town stay (a picture of the screen is kept in snaps for a look afterwards). -> True when clicked."""
-        if getattr(self, "wph_town", None) == self.town_since:
-            return False
-        self.wph_town = self.town_since
         h, w = frame.shape[:2]
         cx, cy = w / 2.0, self.top + (h - self.top) / 2.0
-        gx, gy = cx + self.WP_ARRIVE[0] * s, cy + self.WP_ARRIVE[1] * s
-        pts = [(dx, dy) for dy in range(-66, 67, 22) for dx in range(-110, 111, 22)]
+        if wide:
+            # still no waypoint (another act's town - say after the blue portal from an act 5 stage - is
+            # laid out differently): the mouse goes over the whole view, a coarse grid, once a minute
+            gx, gy = cx, cy
+            pts = [(dx, dy) for dy in range(-200, 161, 40) for dx in range(-360, 361, 55)]
+        else:
+            if getattr(self, "wph_town", None) == self.town_since:
+                return False
+            self.wph_town = self.town_since
+            gx, gy = cx + self.WP_ARRIVE[0] * s, cy + self.WP_ARRIVE[1] * s
+            pts = [(dx, dy) for dy in range(-66, 67, 22) for dx in range(-110, 111, 22)]
         pts.sort(key=lambda p: p[0] ** 2 + p[1] ** 2)
         self.release()
         best = 0.0
@@ -1326,9 +1336,12 @@ class Picker:
             if sc >= 0.7:
                 if self._town_click(x, y, portal_ok=False):
                     self.wp_time = now
-                    self.log("마을: 웨이포인트 자리를 마우스로 찾아 클릭 (화면 %d, %d)" % (x, y))
+                    self.log("마을: 웨이포인트 자리를 마우스로 찾아 클릭 (화면 %d, %d%s)" % (x, y, ", 화면 전체 훑기" if wide else ""))
                     return True
                 break
+        if wide:
+            self.log("마을: 화면 전체를 마우스로 훑었지만 웨이포인트 없음 (가장 비슷한 정도 %.2f) - 1분 뒤 다시" % best)
+            return False
         self.log("마을: 웨이포인트를 못 찾음 (도착 자리 위쪽을 마우스로 훑음, 가장 비슷한 정도 %.2f) - 화면을 snaps에 저장" % best)
         try:
             base = os.path.dirname(os.path.dirname(os.path.abspath(sorter.__file__)))
@@ -2338,6 +2351,29 @@ class Picker:
         s = (h - self.top) / 600.0
         self._portal_now(frame, s, now, me, self.portal, mark)   # (off screen: toward its minimap mark)
 
+    def _portal_again(self, frame, s, portal):
+        """The portal just clicked, found again on a fresh picture: the same kind as chosen (or, the old
+        single portal, the red one nearest the last place). None when it cannot be told for sure."""
+        g = self.io.grab()
+        if g is None or frame is None or g.shape[:2] != frame.shape[:2]:
+            return None
+        try:
+            ports = find_portals(g, s)
+        except Exception:
+            return None
+        if not ports:
+            return None
+        self.portals = ports
+        if len(ports) == 1:
+            p = ports[0]
+            if p[2] == "red" and abs(p[0] - portal[0]) < 160 * s and abs(p[1] - portal[1]) < 160 * s:
+                return p[0], p[1]
+            return None
+        p = self._choose_portal(g, s, time.time())
+        if p is None or abs(p[0] - portal[0]) > 160 * s or abs(p[1] - portal[1]) > 160 * s:
+            return None
+        return p
+
     def _portal_left(self, now, kind):
         """Went through a portal: a new run starts (the engine's stage clock too)."""
         self.log("포탈로 이동함 (%s): 새 판 준비" % self.PORTAL_KO.get(kind, kind))
@@ -2380,7 +2416,11 @@ class Picker:
                 # it: clicked twice in a row, and again every 1.2 s until the run changes)
                 if self._world_click(portal[0], portal[1] + 15 * s, portal_ok=True):     # the lower half of the ring
                     time.sleep(0.35)
-                    self._world_click(portal[0], portal[1] + 15 * s, portal_ok=True)
+                    # the second click where that portal stands NOW: the first one set him walking and the
+                    # view moves with him, so the old spot may lie on another portal (the blue one to town)
+                    p2 = self._portal_again(frame, s, portal)
+                    if p2 is not None:
+                        self._world_click(p2[0], p2[1] + 15 * s, portal_ok=True)
                     self.last_click = self.portal_click = time.time()
                     self.portal_n = getattr(self, "portal_n", 0) + 1
                     if self.portal_n == 1 or self.portal_n % 5 == 0:
