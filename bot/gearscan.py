@@ -21,7 +21,35 @@ UNIQ_CATS = [(108 + 22.3 * i, 75) for i in range(13)] + [(108 + 22.3 * i, 101) f
 UNIQ_LIST = (94, 136, 373, 412)            # x0, y0, x1, y1
 UNIQ_COLS = (140, 235, 328)
 UNIQ_LIST_CENTER = (235, 270)
-SCAN_TABS = sorter.STASH_ORDER
+SCAN_TABS = ("개인", "공유 1", "공유 2", "공유 3", "공유 4", "공유 5", "공유 6")   # (those the stash shows)
+
+
+def _lit_tab(norm, tabs):
+    """The stash tab that is up: its button is clearly lighter than the others. None when unsure."""
+    v = {}
+    for k, (x, y) in tabs.items():
+        box = norm[int(y - 8):int(y + 8), int(x - 10):int(x + 10)]
+        if box.size:
+            v[k] = float(box.astype(np.float32).mean())
+    if len(v) < 2:
+        return None
+    best = max(v, key=v.get)
+    rest = max(x for k, x in v.items() if k != best)
+    return best if v[best] >= rest + 15 else None
+
+
+def _picked_cat(norm):
+    """The kind picked on the 고유 tab (0-based): its icon has a light frame. None when unsure."""
+    e = []
+    for (x, y) in UNIQ_CATS:
+        box = norm[int(y - 11):int(y + 11), int(x - 10):int(x + 10)].astype(np.float32)
+        if box.size == 0:
+            return None
+        edge = np.concatenate([box[:2].reshape(-1, 3), box[-2:].reshape(-1, 3),
+                               box[:, :2].reshape(-1, 3), box[:, -2:].reshape(-1, 3)])
+        e.append(float(edge.mean()))
+    order = sorted(range(len(e)), key=lambda i: -e[i])
+    return order[0] if e[order[0]] >= e[order[1]] + 8 else None
 
 
 # the skills picked in a run: icons at the top left (5 x 5), shown only while a run is on
@@ -129,6 +157,15 @@ def _thumb(norm):
     return 143 + best[0], 143 + best[1]
 
 
+def _cats(norm):
+    """The 고유 tab's row of kind icons (gray): while it stays the same the tab is still the 고유 one."""
+    return cv2.cvtColor(norm[60:115, 95:390], cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+
+def _same_tab(ref, norm):
+    return ref is not None and float(np.abs(_cats(norm) - ref).mean()) < 18.0
+
+
 def _shift(prev, cur):
     """How far the list went up between two pictures of it: where the bottom strip of the earlier one
     is in the later one. None when it is gone (moved a whole page or more)."""
@@ -185,7 +222,15 @@ def scan(io, base_dir, log, stop=None):
     if sorter.seen(n0, "panel") < 0.6 and not sorter.stash_open(n0):
         log("장비 스캔: 대장장이 창(또는 보관함)이 열려 있지 않음. 마을에서 연 뒤 다시 누르세요")
         return None
-    out = os.path.join(base_dir, "gear_scan", time.strftime("%Y%m%d_%H%M%S"))
+    # started with the 고유 tab up and a kind picked there: the scan goes on from that kind (the worn
+    # items, the bags and the other tabs were in the scan before)
+    resume = None
+    if sorter.stash_open(n0):
+        tabs0 = sorter.stash_tabs(n0)
+        if "고유" in tabs0 and _lit_tab(n0, tabs0) == "고유":
+            resume = _picked_cat(n0)
+    out = os.path.join(base_dir, "gear_scan", time.strftime("%Y%m%d_%H%M%S") + ("_고유%02d부터" % (resume + 1)
+                                                                              if resume is not None else ""))
     os.makedirs(out, exist_ok=True)
     tips = []
     count = [0]
@@ -238,7 +283,11 @@ def scan(io, base_dir, log, stop=None):
         return k
 
     prev_fg = None
-    worn = worn_pass()
+    if resume is not None:
+        log("장비 스캔: 고유 탭 %d/%d번째 종류부터 이어서 (착용·인벤토리·보관함 탭은 건너뜀)" % (resume + 1, len(UNIQ_CATS)))
+        worn = 0
+    else:
+        worn = worn_pass()
     if worn == 0 and not halted() and not io.front():
         # with the game behind other windows its info boxes do not show: bring it forward for the scan only
         try:
@@ -248,27 +297,30 @@ def scan(io, base_dir, log, stop=None):
             if win.focus(io.hwnd):
                 log("장비 스캔: 게임 창이 뒤에 있으면 정보창이 안 떠서, 스캔하는 동안만 게임 창을 앞으로 가져옴")
                 time.sleep(0.5)
-                worn = worn_pass()
+                if resume is None:
+                    worn = worn_pass()
             else:
                 prev_fg = None
         except Exception:
             prev_fg = None
-    log("장비 스캔: 착용 %d개" % worn)
+    if resume is None:
+        log("장비 스캔: 착용 %d개" % worn)
 
     # 2) the bags
     base = park()
     nb = geo.normalize(base)
     bag = 0
-    for r in range(sorter.INV_ROWS):
+    for r in range(sorter.INV_ROWS if resume is None else 0):
         for c in range(sorter.INV_COLS):
             if halted() or not sorter.cell_color(nb, c, r):
                 continue
             tip = hover(sorter.cell_center(c, r), base)
             if tip is not None and keep(tip, "인벤_%d_%d" % (c + 1, r + 1)):
                 bag += 1
-    log("장비 스캔: 인벤토리 %d개" % bag)
+    if resume is None:
+        log("장비 스캔: 인벤토리 %d개" % bag)
 
-    def scan_unique():
+    def scan_unique(start=0):
         n_ = geo.normalize(io.grab())
         if not sorter.stash_open(n_):
             io.click(*geo.raw(*sorter.ui_tabs(n_)[1]))
@@ -279,21 +331,50 @@ def scan(io, base_dir, log, stop=None):
         io.click(*geo.raw(*tabs["고유"]))
         time.sleep(0.7)
         b = park()
+
+        def back_to_unique(ci, cx, cy):
+            """The wheel went past the list's end and turned the stash's tab (일반 3 / the next one): the 고유
+            tab and this kind again."""
+            io.click(*geo.raw(*tabs["고유"]))
+            time.sleep(0.7)
+            io.click(*geo.raw(cx, cy))
+            time.sleep(0.6)
+            log("장비 스캔: 고유 %d번째 종류 - 휠이 보관함 탭을 넘겨 고유 탭으로 되돌아옴" % (ci + 1))
+            return park()
         _save(os.path.join(out, "000_화면_보관함_고유.jpg"), b)
         total = 0
         lx, ly = UNIQ_LIST_CENTER
         for ci, (cx, cy) in enumerate(UNIQ_CATS):
+            if ci < start:
+                continue
             if halted():
                 return
             io.click(*geo.raw(cx, cy))
             time.sleep(0.6)
-            for _ in range(4):                       # to the top of the list
-                io.scroll(*geo.raw(lx, ly), 15)
-                time.sleep(0.12)
-            time.sleep(0.3)
+            b = park()
+            if b is None:
+                continue
+            nb0 = geo.normalize(b)
+            ref = _cats(nb0)
+            # to the top of the list - only while there is a scroll bar and it is not at the top already:
+            # the wheel over a list that cannot scroll (or is at its end) turns the stash's TAB instead
+            for _ in range(40):
+                th = _thumb(nb0)
+                if th is None or th[0] <= 150 or halted():
+                    break
+                io.scroll(*geo.raw(lx, ly), 1)
+                time.sleep(0.15)
+                b = park()
+                if b is None:
+                    break
+                nb0 = geo.normalize(b)
+                if not _same_tab(ref, nb0):
+                    b = back_to_unique(ci, cx, cy)
+                    break
             got, page, new_from = 0, 0, UNIQ_LIST[1]
             H = UNIQ_LIST[3] - UNIQ_LIST[1]
-            b = park()
+            if b is None:
+                continue
             while page < 120 and not halted():
                 nb = geo.normalize(b)
                 # the list itself too (names and which are collected), page by page
@@ -313,9 +394,15 @@ def scan(io, base_dir, log, stop=None):
                 moved, end = 0.0, False
                 prev = _list_gray(nb)
                 t_prev = _thumb(nb)
+                if t_prev is None or t_prev[1] >= 397:
+                    break                                # no scroll bar / already at the end: no wheel
                 while moved < 0.5 * H:
                     if halted():
                         end = True
+                        break
+                    tb = _thumb(geo.normalize(b)) if b is not None else None
+                    if tb is None or tb[1] >= 397:
+                        end = True                       # at the end: one more notch would turn the tab
                         break
                     io.scroll(*geo.raw(lx, ly), -1)
                     time.sleep(0.25)
@@ -323,6 +410,11 @@ def scan(io, base_dir, log, stop=None):
                     time.sleep(0.12)
                     b = io.grab()
                     if b is None:
+                        end = True
+                        break
+                    if not _same_tab(ref, geo.normalize(b)):
+                        b = back_to_unique(ci, cx, cy)
+                        moved = 0.0
                         end = True
                         break
                     cur = _list_gray(geo.normalize(b))
@@ -369,7 +461,7 @@ def scan(io, base_dir, log, stop=None):
         log("장비 스캔: 고유 탭 %d개" % total)
 
     # 3) the stash tabs
-    for tab in SCAN_TABS:
+    for tab in (SCAN_TABS if resume is None else ()):
         if halted():
             break
         n_ = geo.normalize(io.grab())
@@ -403,17 +495,18 @@ def scan(io, base_dir, log, stop=None):
                     got += 1
         log("장비 스캔: 보관함 %s %d개" % (tab, got))
     # back to the shop tab, cursor off the items
-    try:
-        n_ = geo.normalize(io.grab())
-        if sorter.seen(n_, "panel") >= 0.6:
-            io.click(*geo.raw(*sorter.ui_tabs(n_)[0]))
-    except Exception:
-        pass
+    if resume is None:
+        try:
+            n_ = geo.normalize(io.grab())
+            if sorter.seen(n_, "panel") >= 0.6:
+                io.click(*geo.raw(*sorter.ui_tabs(n_)[0]))
+        except Exception:
+            pass
     park()
 
     # 4) the 고유 (collection) tab: every category, the whole list scrolled through
     if not halted():
-        scan_unique()
+        scan_unique(resume or 0)
 
     if prev_fg:
         try:
