@@ -201,7 +201,7 @@ def scan(io, base_dir, log, stop=None):
     def hover(pt, base, tries=6):
         """Rest the cursor on pt until the info box shows (it can take a moment; with the game behind other
         windows the box may flicker, so the cursor is nudged and the screen read again)."""
-        if base is None:
+        if base is None or halted():
             return None
         x, y = geo.raw(*pt)
         for i in range(tries):
@@ -314,6 +314,9 @@ def scan(io, base_dir, log, stop=None):
                 prev = _list_gray(nb)
                 t_prev = _thumb(nb)
                 while moved < 0.5 * H:
+                    if halted():
+                        end = True
+                        break
                     io.scroll(*geo.raw(lx, ly), -1)
                     time.sleep(0.25)
                     io.move(*geo.raw(*sorter.PARK))
@@ -423,6 +426,9 @@ def scan(io, base_dir, log, stop=None):
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for fn in sorted(os.listdir(out)):
             z.write(os.path.join(out, fn), fn)
+    if halted():
+        log("장비 스캔 멈춤 (F9 / F10): 그때까지 찍은 아이템 %d개만 ZIP으로 -> %s" % (count[0], zpath))
+        return zpath
     _set_pending(out)
     log("장비 스캔 끝: 아이템 %d개 -> %s" % (count[0], zpath))
     log("장비 스캔: 다음 판 보스 처치 직후 스킬 정보창도 찍어서 이 ZIP에 더함 (그 뒤 보내 주세요)")

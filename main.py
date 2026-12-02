@@ -819,9 +819,12 @@ class App(tk.Tk):
     def _gear_scan(self):
         """Info boxes of all worn / bag / stash items into one ZIP (the smith's window must be open)."""
         if getattr(self, "scanning", False):
+            self.scan_stop.set()                       # F10 / the button again while it runs: stop
+            self._say("장비 스캔 멈추는 중 (지금 찍는 아이템까지만)")
             return
         self.scanning = True
-        self._say("장비 스캔 시작: 끝날 때까지 마우스를 움직이지 마세요 (게임 창이 앞에 있을 때)")
+        self.scan_stop = threading.Event()
+        self._say("장비 스캔 시작: 끝날 때까지 마우스를 움직이지 마세요. 멈추려면 F9 또는 F10")
 
         def work():
             from bot.gameio import GameIO
@@ -832,7 +835,7 @@ class App(tk.Tk):
                 return
             io = GameIO(TITLE)
             try:
-                z = gearscan.scan(io, BASE, lambda m: self.q.put(("log", m)))
+                z = gearscan.scan(io, BASE, lambda m: self.q.put(("log", m)), self.scan_stop)
                 if z:
                     try:
                         os.startfile(os.path.dirname(z))
@@ -1262,6 +1265,9 @@ class App(tk.Tk):
                 elif kind == "rec":
                     self.rec_toggle()
                 elif kind == "halt":
+                    if getattr(self, "scanning", False):
+                        self.scan_stop.set()              # F9 also stops the gear scan
+                        self._say("장비 스캔 멈추는 중 (F9)")
                     if (getattr(self, "gamble_st", None) or {}).get("on"):
                         self._gamble(False, "F9")         # F9 (즉시 중지) also stops the gambling
                     self.halt()
