@@ -2666,24 +2666,29 @@ def leave_via_menu(io, log, open_menu, keys=None, attempt=1):
         if r != "confirm":
             close_all()
             return False
-    # "게임을 저장하고 나갈까요?": its lower button
+    # "게임을 저장하고 나갈까요?": its lower button. Since the 2026-11-30 patch Down+Enter lands on the upper
+    # button (back to the game) every time, so: the one that worked last first, else a different one each
+    # attempt (a wrong one closes the box, and the next attempt opens it again)
     cx, cy = geo.raw(*CONFIRM_EXIT)
-    tries = []
+    ways = [("click", None)]
     if has_keys:
-        tries += [("keys", ["down", "enter"])]   # (this one leaves every time; the click first never did)
-    tries += [("click", None)]
-    if has_keys:
-        tries += [("keys", ["tab", "enter"] if keys.get("tab") else ["enter"])]
+        ways += [("keys", ["enter"]), ("keys", ["down", "enter"])]
+    first = CONFIRM_OK[0] if CONFIRM_OK[0] in range(len(ways)) else (attempt - 1) % len(ways)
+    tries = [ways[first]] + [w_ for i_, w_ in enumerate(ways) if i_ != first]
     for how, seq in tries:
         if how == "click":
             io.move(cx, cy)
-            time.sleep(0.15)
+            time.sleep(0.3)
             io.click(cx, cy)
+            if wait_left(0.6) == "confirm":
+                io.click(cx, cy)                  # (a first click may only move the highlight)
         else:
             time.sleep(0.2)                       # the box may still be coming up
             press(seq, gap=0.25)                  # (Down then Enter 0.1 s apart: the Down was lost once and
                                                   # the Enter took the upper button: back to the game)
         r = wait_left(3.5)
+        if r == "left":
+            CONFIRM_OK[0] = ways.index((how, seq))
         log("확인 창 '저장 후 나가기' (%s) -> %s" % ("클릭" if how == "click" else "+".join(seq),
                                              {"left": "마을로 나감", "confirm": "창 그대로", "menu": "메뉴로 돌아감",
                                               "game": "게임으로 돌아감"}[r]))
@@ -2697,6 +2702,7 @@ def leave_via_menu(io, log, open_menu, keys=None, attempt=1):
 
 
 SUBMENU_NEED = 0.7
+CONFIRM_OK = [None]                       # which way through the confirm box worked last
 CONFIRM_EXIT = (400, 375)                 # "저장 후 나가기" button of the "게임을 저장하고 나갈까요?" box
 
 

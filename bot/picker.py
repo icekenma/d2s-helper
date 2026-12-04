@@ -958,6 +958,7 @@ class Picker:
         self.leave_t0, self.leave_esc, self.leave_gone = None, False, None
         self.portal_n = 0
         self.pvec = None
+        self.portal_force = None
         self.town_since = None
         self.forced = False
         self.route_played, self.route_note, self.route_end = False, False, None
@@ -2257,6 +2258,8 @@ class Picker:
         """Which portal ends this run: 'town' (the stash / a tidy-up / another stage has to be picked at the
         waypoint), 'same' (the stage set on the phone again) or 'next' (no stage set: the newest open one)."""
         st = self.state
+        if getattr(self, "portal_force", None):
+            return self.portal_force                   # (the red one could not be reached: the blue one)
         if st.get("town_tidy") or st.get("ess_check") or (st.get("tidy_now", 0) or 0) > self.tidy_seen:
             return "town"
         stage = int(st.get("target", self.opts.get("town_stage", 0)) or 0)
@@ -2357,6 +2360,16 @@ class Picker:
                 self._portal_left(now, want)
             return
         self.leave_gone = None
+        if want != "town" and now - self.leave_t0 > 12 and getattr(self, "portal_n", 0) >= 6 and \
+                any(p[2] == "blue" for p in self.portals):
+            # clicked the red portal again and again but he does not get there (chests and barrels round
+            # the boss can wall him in): the blue one to town instead - the waypoint takes him on from there
+            self.portal_force = "town"
+            self.portal_kind = None
+            self.leave_t0 = now
+            self.portal_n = 0
+            self.log("빨간 포탈로 12초 동안 들어가지 못함 (상자 등에 막힌 듯): 파란 포탈로 마을 -> 웨이포인트로 다음 판")
+            return
         if now - self.leave_t0 > 40 or (now - self.leave_t0 > 25 and (not self.portal_click or now - self.portal_click > 8)):
             self.leave_esc = True
             self.log("%d초 동안 포탈로 들어가지 못함: Esc -> 저장 후 나가기로 마을로" % (now - self.leave_t0))
