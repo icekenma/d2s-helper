@@ -1192,7 +1192,48 @@ class App(tk.Tk):
         self.b_run.configure(text="시작 (F8)", style="Gold.TButton")
         self.l_state.configure(text="멈춰 있음", fg=DIM)
 
+    def _stuck_shot(self, why, every=60):
+        """A picture of the game when nothing happens (or something failed), at most once a minute, into
+        the data folder's 'stuck' (the newest 200 kept): something to look at afterwards without asking."""
+        now = time.time()
+        if now - getattr(self, "stuck_at", 0.0) < every:
+            return
+        self.stuck_at = now
+
+        def work():
+            try:
+                import cv2
+                from bot.gameio import GameIO
+                io = GameIO(TITLE)
+                try:
+                    img = io.grab()
+                finally:
+                    io.close()
+                if img is None:
+                    return
+                h, w = img.shape[:2]
+                if w > 1280:
+                    img = cv2.resize(img, (1280, int(h * 1280 / w)), interpolation=cv2.INTER_AREA)
+                d = paths.p("stuck")
+                os.makedirs(d, exist_ok=True)
+                fn = time.strftime("%Y%m%d_%H%M%S") + ".jpg"
+                ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ok:
+                    buf.tofile(os.path.join(d, fn))
+                    with open(os.path.join(d, "index.txt"), "a", encoding="utf-8") as f:
+                        f.write("%s  %s\n" % (fn, why))
+                for old in sorted(x for x in os.listdir(d) if x.endswith(".jpg"))[:-200]:
+                    try:
+                        os.remove(os.path.join(d, old))
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
     def _say(self, msg):
+        if any(k in msg for k in ("찾지 못함", "들어가지 못함", "못 찾음", "가지 못함", "게임으로 돌아감", "모르는 화면")):
+            self._stuck_shot(msg[:70], every=20)      # a failure: a picture of what was on screen
         self.last_line = time.time()
         line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
         logfile.write(msg, self.last_line)          # every line also into the day file (phone: 로그 파일 받기)
@@ -1275,6 +1316,7 @@ class App(tk.Tk):
             pass
         if self.engine and time.time() - self.last_line > 20:
             self._say("(20초 동안 새 로그 없음 - 현재 화면 기록)")
+            self._stuck_shot("20초 동안 새 로그 없음")
         if self.engine and self.started_at:
             s = int(time.time() - self.started_at)
             self.l_state.configure(text="진행 중  %02d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60), fg=GREEN)
