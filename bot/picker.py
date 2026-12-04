@@ -2651,11 +2651,13 @@ class Picker:
         except Exception:
             self.portals = []
         self.portal = self._choose_portal(frame, s, now)
-        full_set = sum(1 for p in self.portals if p[2] == "red") >= 2 and any(p[2] == "blue" for p in self.portals)
+        # the blue town portal stands only after the boss died (with the two red ones beside it - one of
+        # them may be out of view, say after the helper restarted with him walked off): blue + a red one
+        full_set = sum(1 for p in self.portals if p[2] == "red") >= 1 and any(p[2] == "blue" for p in self.portals)
         if self.over_since is None and full_set and self.run_text and self._boss_ok(now, True):
             # the town portal and the two red ones stand only after the boss died: as good as the notice
             if now - self.gate_at > 30:
-                self.log("보스 처치 뒤 생기는 포탈 3개(파랑 1, 빨강 2) 확인")
+                self.log("보스 처치 뒤 생기는 포탈 확인 (파랑 1, 빨강 %d)" % sum(1 for p in self.portals if p[2] == "red"))
             self.gate_at = now
             self.over_since = now
             self.last_gain = now
